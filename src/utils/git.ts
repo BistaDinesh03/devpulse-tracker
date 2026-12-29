@@ -1,6 +1,7 @@
 import { execSync, execFileSync } from 'child_process';
 import * as os from 'os';
 import * as path from 'path';
+import { gitDateBounds } from './dates';
 
 /**
  * Get the user's default shell for the current platform.
@@ -188,24 +189,15 @@ export function getGitStats(repoPath: string): GitStats | null {
     if (!isGitAvailable()) return null;
     if (!isGitRepo(repoPath)) return null;
 
-    const now = new Date();
-    const today = now.toISOString().slice(0, 10);
-    
-    // Start of current week (Sunday)
-    const weekStart = new Date(now);
-    weekStart.setDate(now.getDate() - now.getDay());
-    const weekStr = weekStart.toISOString().slice(0, 10);
-    
-    // Start of current month
-    const monthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+    const bounds = gitDateBounds();
 
     return {
         available: true,
         branch: getBranch(repoPath),
         repoName: getRepoName(repoPath),
-        commitsToday: countCommitsByAuthor(repoPath, `${today}T00:00:00`, `${today}T23:59:59`),
-        commitsWeek: countCommitsByAuthor(repoPath, `${weekStr}T00:00:00`),
-        commitsMonth: countCommitsByAuthor(repoPath, `${monthStr}T00:00:00`),
+        commitsToday: countCommitsByAuthor(repoPath, bounds.today, bounds.until),
+        commitsWeek: countCommitsByAuthor(repoPath, bounds.week, bounds.until),
+        commitsMonth: countCommitsByAuthor(repoPath, bounds.month, bounds.until),
         commitsTotal: countTotalCommits(repoPath),
         filesChanged: countFilesChanged(repoPath),
         recentMessages: getRecentMessages(repoPath, 5),

@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
+import { gitDateBounds, localDateFromKey, localDateKey, monthStartStr, weekStartStr } from './utils/dates';
 
 // ─── Types ──────────────────────────────
 interface Goal { target: number; unit: string; label: string; }
@@ -40,9 +41,7 @@ const outputChannel = vscode.window.createOutputChannel('DevPulse', { log: true 
 function log(msg: string): void { outputChannel.appendLine(`[${new Date().toISOString()}] ${msg}`); }
 
 // ─── Utility functions ──────────────────
-const todayStr = (): string => new Date().toISOString().slice(0, 10);
-const weekStartStr = (o = 0): string => { const d = new Date(); d.setDate(d.getDate() - d.getDay() - o * 7); return d.toISOString().slice(0, 10); };
-const monthStartStr = (): string => new Date().toISOString().slice(0, 7);
+const todayStr = (): string => localDateKey(new Date());
 
 /**
  * Format milliseconds into human-readable duration.
@@ -83,8 +82,8 @@ const todayMs = (): number => ((savedData[todayStr()] as any)?.ms || 0) + sessio
 const todayLines = (): number => ((savedData[todayStr()] as any)?.lines || 0) + sessionLines;
 const todaySessions = (): number => ((savedData[todayStr()] as any)?.sessions || 0) + focusSessions;
 const todayLangs = (): Record<string, number> => { const m: Record<string, number> = { ...((savedData[todayStr()] as any)?.langs || {}) }; for (const [l, n] of Object.entries(sessionLanguages)) m[l] = (m[l] || 0) + n; return m; };
-function getStreak(): number { let s = 0; const d = new Date(); if (todayMs() === 0 && (!savedData[todayStr()] || (savedData[todayStr()] as any)?.ms === 0)) d.setDate(d.getDate() - 1); for (let i = 0; i < 400; i++) { const k = d.toISOString().slice(0, 10); if ((k === todayStr() ? todayMs() : ((savedData[k] as any)?.ms || 0)) > 0) { s++; d.setDate(d.getDate() - 1); } else break; } return s || 0; }
-function bestStreak(): number { let b = 0, c = 0, p: Date | null = null; for (const k of Object.keys(savedData).filter(k => k !== '_projects').sort()) { const ms = k === todayStr() ? todayMs() : ((savedData[k] as any)?.ms || 0); if (ms > 0) { const d = new Date(k); if (p && (d.getTime() - p.getTime()) / 86_400_000 <= 1.5) c++; else c = 1; p = d; if (c > b) b = c; } else c = 0; } return b || 0; }
+function getStreak(): number { let s = 0; const d = new Date(); if (todayMs() === 0 && (!savedData[todayStr()] || (savedData[todayStr()] as any)?.ms === 0)) d.setDate(d.getDate() - 1); for (let i = 0; i < 400; i++) { const k = localDateKey(d); if ((k === todayStr() ? todayMs() : ((savedData[k] as any)?.ms || 0)) > 0) { s++; d.setDate(d.getDate() - 1); } else break; } return s || 0; }
+function bestStreak(): number { let b = 0, c = 0, p: Date | null = null; for (const k of Object.keys(savedData).filter(k => k !== '_projects').sort()) { const ms = k === todayStr() ? todayMs() : ((savedData[k] as any)?.ms || 0); if (ms > 0) { const d = localDateFromKey(k); if (p && (d.getTime() - p.getTime()) / 86_400_000 <= 1.5) c++; else c = 1; p = d; if (c > b) b = c; } else c = 0; } return b || 0; }
 const totalHours = (): number => { let ms = todayMs(); for (const [k, d] of Object.entries(savedData)) { if (k !== todayStr() && k !== '_projects') ms += (d as any)?.ms || 0; } return Math.floor(ms / 3_600_000); };
 const totalLines = (): number => { let n = todayLines(); for (const [k, d] of Object.entries(savedData)) { if (k !== todayStr() && k !== '_projects') n += (d as any)?.lines || 0; } return n; };
 const weekMs = (): number => { const w = weekStartStr(); let ms = 0; for (const [k, d] of Object.entries(savedData)) { if (k >= w && k !== '_projects') ms += (d as any)?.ms || 0; } return ms + (todayStr() >= w ? sessionMs : 0); };
@@ -98,12 +97,29 @@ function isGitInstalled(): boolean { try { execFileSync('git', ['--version'], { 
 function findGitRepo(): string | null { const f = vscode.workspace.workspaceFolders; if (!f?.length) return null; const r = f[0].uri.fsPath; try { execFileSync('git', ['rev-parse', '--git-dir'], { cwd: r, stdio: 'pipe', windowsHide: true }); return r; } catch { return null; } }
 function countLines(text: string): number { return text ? text.split('\n').filter(l => l.length > 0).length : 0; }
 function getGitStats(): GitStats {
-    const now = Date.now(); if (cachedGitStats && (now - lastGitCheck) < GIT_CACHE_MS) return cachedGitStats;
+    const now = Date.now();
+    if (cachedGitStats && now - lastGitCheck < GIT_CACHE_MS &&
+        localDateKey(new Date(lastGitCheck)) === localDateKey(new Date(now))) return cachedGitStats;
     const def: GitStats = { available: false, branch: '', commitsToday: 0, commitsWeek: 0, commitsMonth: 0, commitsTotal: 0, filesChanged: 0, recentMessages: [], repoName: '' };
     if (!isGitInstalled()) return def; const rp = findGitRepo(); if (!rp) return def;
     try { const br = git(['rev-parse', '--abbrev-ref', 'HEAD'], rp); const rn = path.basename(rp); const au = git(['config', 'user.name'], rp); if (!au) { cachedGitStats = { ...def, available: true, branch: br, repoName: rn }; lastGitCheck = now; return cachedGitStats; }
-        const ts = todayStr(); const ws = weekStartStr(); const ms = monthStartStr() + '-01';
-        cachedGitStats = { available: true, branch: br, commitsToday: countLines(git(['log', '--oneline', `--since=${ts}T00:00:00`, `--until=${ts}T23:59:59`, `--author=${au}`], rp)), commitsWeek: countLines(git(['log', '--oneline', `--since=${ws}T00:00:00`, `--author=${au}`], rp)), commitsMonth: countLines(git(['log', '--oneline', `--since=${ms}T00:00:00`, `--author=${au}`], rp)), commitsTotal: parseInt(git(['rev-list', '--count', 'HEAD', `--author=${au}`], rp), 10) || 0, filesChanged: countLines(git(['diff', '--name-only', 'HEAD'], rp)), recentMessages: git(['log', '-5', '--pretty=format:%s', `--author=${au}`], rp).split('\n').filter(m => m.length > 0).slice(0, 5), repoName: rn }; lastGitCheck = now; return cachedGitStats; } catch { return def; }
+        const bounds = gitDateBounds(new Date(now));
+        const commitsSince = (since: string): number => countLines(git([
+            'log', '--oneline', `--since=${since}`, `--until=${bounds.until}`, `--author=${au}`,
+        ], rp));
+        cachedGitStats = {
+            available: true, branch: br, repoName: rn,
+            commitsToday: commitsSince(bounds.today),
+            commitsWeek: commitsSince(bounds.week),
+            commitsMonth: commitsSince(bounds.month),
+            commitsTotal: parseInt(git(['rev-list', '--count', 'HEAD', `--author=${au}`], rp), 10) || 0,
+            filesChanged: countLines(git(['diff', '--name-only', 'HEAD'], rp)),
+            recentMessages: git(['log', '-5', '--pretty=format:%s', `--author=${au}`], rp)
+                .split('\n').filter(m => m.length > 0).slice(0, 5),
+        };
+        lastGitCheck = now;
+        return cachedGitStats;
+    } catch { return def; }
 }
 
 // ─── Cleanup ────────────────────────────
@@ -299,7 +315,7 @@ function buildDashboardHTML(): string {
     const g = getGoalsConfig(); const tm = todayMs(); const tl = todayLines(); const ts = todaySessions();
     const lg = todayLangs(); const st = getStreak(); const bs = bestStreak(); const th = totalHours(); const tll = totalLines();
     const wm = weekMs(); const wd = weekDays(); const mm = monthMs(); const md = monthDays();
-    const yk = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    const yk = localDateKey(new Date(), 1);
     const ym = (savedData[yk] as any)?.ms || 0; const tr = ym > 0 ? Math.round(((tm - ym) / ym) * 100) : 0;
     const dt = Math.floor(tm / 60_000); const dtD = dt >= g.daily.time.target;
     const dlD = tl >= g.daily.lines.target; const dsD = ts >= g.daily.sessions.target;
@@ -312,19 +328,19 @@ function buildDashboardHTML(): string {
     let lr = ''; for (const [l, n] of langs.slice(0, 4)) { const p = Math.round((n / tlT) * 100); const c = lc[l.toLowerCase()] || '#8b949e'; lr += `<div class="lr"><span class="ld" style="background:${c}"></span><span class="ln">${l}</span><span class="lp">${p}%</span></div>`; } if (!lr) lr = '<div class="lempty"><strong>No language activity yet.</strong><br>Save a file to see your breakdown.</div>';
 
     let hm = ''; const nw = new Date();
-    for (let w = 25; w >= 0; w--) for (let d = 6; d >= 0; d--) { const dt = new Date(nw); dt.setDate(dt.getDate() - (w * 7 + d)); const k = dt.toISOString().slice(0, 10); const it = k === todayStr(); const ms = it ? tm : ((savedData[k] as any)?.ms || 0); let lv = 0; const h = ms / 3_600_000; if (h > 0) lv = 1; if (h > 0.5) lv = 2; if (h > 2) lv = 3; if (h > 4) lv = 4; hm += `<div class="hmc hl${lv}" data-tip="${k}: ${formatDuration(ms)}"${it ? ' style="outline:1px solid var(--vscode-focusBorder,#007acc)"' : ''} tabindex="0" role="img" aria-label="${k}: ${formatDuration(ms)}"></div>`; }
+    for (let w = 25; w >= 0; w--) for (let d = 6; d >= 0; d--) { const k = localDateKey(nw, w * 7 + d); const it = k === todayStr(); const ms = it ? tm : ((savedData[k] as any)?.ms || 0); let lv = 0; const h = ms / 3_600_000; if (h > 0) lv = 1; if (h > 0.5) lv = 2; if (h > 2) lv = 3; if (h > 4) lv = 4; hm += `<div class="hmc hl${lv}" data-tip="${k}: ${formatDuration(ms)}"${it ? ' style="outline:1px solid var(--vscode-focusBorder,#007acc)"' : ''} tabindex="0" role="img" aria-label="${k}: ${formatDuration(ms)}"></div>`; }
 
-    const wd_: number[] = []; for (let i = 6; i >= 0; i--) { const dt = new Date(nw); dt.setDate(dt.getDate() - i); const k = dt.toISOString().slice(0, 10); wd_.push(k === todayStr() ? tm : ((savedData[k] as any)?.ms || 0)); }
+    const wd_: number[] = []; for (let i = 6; i >= 0; i--) { const k = localDateKey(nw, i); wd_.push(k === todayStr() ? tm : ((savedData[k] as any)?.ms || 0)); }
     const mxW = Math.max(...wd_, 60_000); const dl_ = ['S', 'M', 'T', 'W', 'T', 'F', 'S']; let wb = '';
     for (let i = 0; i < 7; i++) { const h = wd_[i] / 3_600_000; const bp = Math.max((h / (mxW / 3_600_000)) * 48, 3); const it = i === 6; wb += `<div class="bw"><div class="b ${it ? 'bt' : h > 0 ? 'ba' : 'bi'}" style="height:${bp}px" role="img" aria-label="${dl_[(nw.getDay() - 6 + i + 7) % 7]}: ${formatDuration(wd_[i])}"></div><span class="bd${it ? ' bda' : ''}">${dl_[(nw.getDay() - 6 + i + 7) % 7]}</span></div>`; }
 
     // Insights
     const wk = weekStartStr(); const ek = todayStr(); let twm = 0, twl = 0, tws = 0, twls = 0; const dm: Record<string, number> = {}; const dByDate: Record<string, number> = {}; const dn = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-    for (const [k, d] of Object.entries(savedData)) { if (k === '_projects' || k < wk || k > ek) continue; const dy = d as { ms?: number; lines?: number; sessions?: number }; const ms = dy.ms || 0; twm += ms; twl += dy.lines || 0; tws += dy.sessions || 0; if (ms > twls) twls = ms; dByDate[k] = ms; const dt = new Date(k); dm[dn[dt.getDay()]] = (dm[dn[dt.getDay()]] || 0) + ms; }
+    for (const [k, d] of Object.entries(savedData)) { if (k === '_projects' || k < wk || k > ek) continue; const dy = d as { ms?: number; lines?: number; sessions?: number }; const ms = dy.ms || 0; twm += ms; twl += dy.lines || 0; tws += dy.sessions || 0; if (ms > twls) twls = ms; dByDate[k] = ms; const dt = localDateFromKey(k); dm[dn[dt.getDay()]] = (dm[dn[dt.getDay()]] || 0) + ms; }
     twm += sessionMs; twl += sessionLines; tws += focusSessions; if (sessionMs > 0) dByDate[ek] = (dByDate[ek] || 0) + sessionMs;
     let favDay = '', favMs = 0; for (const [nn, dd] of Object.entries(dm)) { if (dd > favMs) { favMs = dd; favDay = nn; } }
     let bdKey = '', bm_ = 0; for (const [k, ms] of Object.entries(dByDate)) { if (ms > bm_) { bm_ = ms; bdKey = k; } }
-    const bd_ = bdKey ? `${dn[new Date(bdKey).getDay()].slice(0, 3)} ${Number(bdKey.slice(8, 10))}` : '—';
+    const bd_ = bdKey ? `${dn[localDateFromKey(bdKey).getDay()].slice(0, 3)} ${Number(bdKey.slice(8, 10))}` : '—';
     let pkHour = -1, pkMs = 0; for (const [h, ms] of Object.entries(hourBuckets)) { if (ms > pkMs) { pkMs = ms; pkHour = Number(h); } }
     const pkLabel = pkHour >= 0 ? `${String(pkHour).padStart(2, '0')}:00` : '—';
     const projWeek = Object.values(projects).filter(p => Array.from(p.daysActive).some(dd => dd >= wk && dd <= ek)).length;
@@ -423,7 +439,7 @@ function buildWrappedHTML(period: 'monthly' | 'yearly'): string {
 
     // Mini 6-month activity heatmap
     const nw = new Date(); let heat = '';
-    for (let w = 25; w >= 0; w--) for (let d = 6; d >= 0; d--) { const dt = new Date(nw); dt.setDate(dt.getDate() - (w * 7 + d)); const k = dt.toISOString().slice(0, 10); const ms = k === todayStr() ? todayMs() : ((savedData[k] as { ms?: number } | undefined)?.ms || 0); const h = ms / 3_600_000; let lv = 0; if (h > 0) lv = 1; if (h > 0.5) lv = 2; if (h > 2) lv = 3; if (h > 4) lv = 4; heat += `<div class="whmc whl${lv}" title="${k}: ${formatDuration(ms)}"></div>`; }
+    for (let w = 25; w >= 0; w--) for (let d = 6; d >= 0; d--) { const k = localDateKey(nw, w * 7 + d); const ms = k === todayStr() ? todayMs() : ((savedData[k] as { ms?: number } | undefined)?.ms || 0); const h = ms / 3_600_000; let lv = 0; if (h > 0) lv = 1; if (h > 0.5) lv = 2; if (h > 2) lv = 3; if (h > 4) lv = 4; heat += `<div class="whmc whl${lv}" title="${k}: ${formatDuration(ms)}"></div>`; }
 
     const slideArr: string[] = [];
     slideArr.push(`<div class="slide sa"><div class="anim"><div class="wl">Developer Wrapped</div></div><div class="anim ad1"><div class="wb">${title}</div></div><div class="anim ad2"><div class="ws">${st}</div></div></div>`);
